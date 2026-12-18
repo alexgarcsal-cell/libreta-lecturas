@@ -224,7 +224,7 @@ const KINDS={
 const KIND_ORDER=Object.keys(KINDS);
 
 /* ---------- datos ---------- */
-const DEF=()=>({v:1,books:[],sagas:[],entries:[],relations:[],settings:{size:'normal',theme:'auto',sort:'az',lastBackup:0,hideInstall:false}});
+const DEF=()=>({v:1,books:[],sagas:[],entries:[],relations:[],settings:{size:'normal',theme:'auto',sort:'az',lastBackup:0,hideInstall:false},sync:{uid:null,known:{}}});
 let S=DEF();
 let _db=null;
 function idb(){
@@ -241,6 +241,143 @@ async function saveNow(){
   clearTimeout(saveT);
   try{const d=await idb();await new Promise((res,rej)=>{const t=d.transaction('kv','readwrite');t.objectStore('kv').put(S,'state');t.oncomplete=res;t.onerror=()=>rej(t.error);});}
   catch(e){try{localStorage.setItem('libreta-state',JSON.stringify(S));}catch(_){toast('No se pudo guardar. Revisa el espacio del teléfono.');}}
+  scheduleSync();
+}
+
+/* ---------- nube (Firebase) ---------- */
+// Configuración del proyecto Firebase (no es secreta: la seguridad la dan las reglas de Firestore).
+const FB_CONFIG={
+  apiKey:'AIzaSyCbv_FJ5qeOYRAOY6A_UqYn3jWGg2x8iko',
+  authDomain:'libreta-lecturas.firebaseapp.com',
+  projectId:'libreta-lecturas',
+  storageBucket:'libreta-lecturas.firebasestorage.app',
+  messagingSenderId:'1086485078803',
+  appId:'1:1086485078803:web:d5ebd61b47c7aca863f0e6'
+};
+const FB_V='13.5.1';
+let fb=null,fbLoading=null;
+const SYNC={user:null,authKnown:false,ready:false,state:'off',inflight:new Map(),unsub:null};
+function stableStr(v){
+  if(v===null||typeof v!=='object') return JSON.stringify(v===undefined?null:v);
+  if(Array.isArray(v)) return '['+v.map(stableStr).join(',')+']';
+  return '{'+Object.keys(v).filter(k=>v[k]!==undefined).sort().map(k=>JSON.stringify(k)+':'+stableStr(v[k])).join(',')+'}';
+}
+function hashObj(o){
+  const s=stableStr(o);let h1=0xdeadbeef,h2=0x41c6ce57;
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677);}
+  h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);
+  h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);
+  return (h2>>>0).toString(36)+(h1>>>0).toString(36)+':'+s.length;
+}
+const COLS=[['book','books'],['entry','entries'],['rel','relations'],['saga','sagas']];
+function fbInit(){
+  if(!FB_CONFIG) return Promise.resolve(null);
+  if(fb) return Promise.resolve(fb);
+  if(fbLoading) return fbLoading;
+  const u=n=>`https://www.gstatic.com/firebasejs/${FB_V}/firebase-${n}.js`;
+  fbLoading=Promise.all([import(u('app')),import(u('auth')),import(u('firestore'))]).then(([appM,authM,fsM])=>{
+    const app=appM.initializeApp(FB_CONFIG);
+    fb={auth:authM.getAuth(app),db:fsM.getFirestore(app),A:authM,F:fsM};
+    fb.auth.languageCode='es';
+    authM.onAuthStateChanged(fb.auth,onUser);
+    authM.getRedirectResult(fb.auth).catch(()=>{});
+    return fb;
+  }).catch(e=>{console.warn('Firebase no cargó',e);fbLoading=null;return null;});
+  return fbLoading;
+}
+function onUser(u){
+  if(SYNC.unsub){SYNC.unsub();SYNC.unsub=null;}
+  SYNC.user=u;SYNC.authKnown=true;SYNC.ready=false;SYNC.inflight.clear();
+  if(!u){updateSync();softRender();return;}
+  if(!S.sync||S.sync.uid!==u.uid){S.sync={uid:u.uid,known:{}};save();}
+  const col=fb.F.collection(fb.db,'users',u.uid,'items');
+  SYNC.unsub=fb.F.onSnapshot(col,applyRemote,err=>{console.warn(err);SYNC.state='error';updateSync();});
+  updateSync();softRender();
+}
+function findLocal(id){
+  for(const [k,arr] of COLS){const o=S[arr].find(x=>x.id===id);if(o) return {k,arr,o};}
+  return null;
+}
+function applyRemote(snap){
+  let changed=false;const known=S.sync.known;
+  for(const ch of snap.docChanges()){
+    if(ch.type==='removed'||ch.doc.metadata.hasPendingWrites) continue;
+    const id=ch.doc.id,v=ch.doc.data();
+    const remoteH=v.del?'del':hashObj(v.d);
+    const cur=findLocal(id);const curH=cur?hashObj(cur.o):'del';
+    if(curH===remoteH){known[id]=remoteH;continue;}
+    const localDirty=curH!==(known[id]||'del');
+    if(localDirty) continue; // este teléfono tiene un cambio más nuevo: se sube y gana
+    if(v.del){if(cur) S[cur.arr]=S[cur.arr].filter(x=>x.id!==id);}
+    else{
+      const arr=(COLS.find(c=>c[0]===v.k)||[])[1];if(!arr) continue;
+      if(cur&&cur.arr===arr){const i=S[arr].indexOf(cur.o);S[arr][i]=v.d;}
+      else{if(cur) S[cur.arr]=S[cur.arr].filter(x=>x.id!==id);S[arr].push(v.d);}
+    }
+    known[id]=remoteH;changed=true;
+  }
+  SYNC.ready=true;
+  save();
+  if(changed) softRender();
+  updateSync();
+}
+let pushT=null;
+function scheduleSync(){if(!SYNC.user) return;clearTimeout(pushT);pushT=setTimeout(pushSync,700);}
+function pushSync(){
+  if(!fb||!SYNC.user||!SYNC.ready) return;
+  const uid=SYNC.user.uid,known=S.sync.known,cur=new Map();
+  for(const [k,arr] of COLS) for(const o of S[arr]){
+    if(k==='book'&&!(o.title||'').trim()) continue;
+    if(k==='entry'&&!(o.name||'').trim()) continue;
+    cur.set(o.id,{k,o});
+  }
+  const ops=[];
+  for(const [id,{k,o}] of cur){const h=hashObj(o);if(known[id]!==h&&SYNC.inflight.get(id)!==h) ops.push({id,h,data:{k,d:JSON.parse(JSON.stringify(o)),t:Date.now(),del:false}});}
+  for(const id of Object.keys(known)){if(!cur.has(id)&&known[id]!=='del'&&SYNC.inflight.get(id)!=='del') ops.push({id,h:'del',data:{k:'',d:null,t:Date.now(),del:true}});}
+  for(const op of ops){
+    SYNC.inflight.set(op.id,op.h);
+    fb.F.setDoc(fb.F.doc(fb.db,'users',uid,'items',op.id),op.data)
+      .then(()=>{if(SYNC.inflight.get(op.id)===op.h)SYNC.inflight.delete(op.id);S.sync.known[op.id]=op.h;saveQuiet();updateSync();})
+      .catch(e=>{console.warn(e);SYNC.inflight.delete(op.id);SYNC.state='error';updateSync(true);});
+  }
+  updateSync();
+}
+let quietT=null;
+function saveQuiet(){clearTimeout(quietT);quietT=setTimeout(async()=>{try{const d=await idb();d.transaction('kv','readwrite').objectStore('kv').put(S,'state');}catch(e){}},800);}
+const SYNC_UI={
+  off:['ti-cloud-off','No estás guardando en la nube'],
+  syncing:['ti-cloud','Conectando con la nube…'],
+  ok:['ti-cloud-check','Todo guardado en la nube'],
+  saving:['ti-cloud-upload','Guardando en la nube…'],
+  offline:['ti-cloud-off','Sin internet: se guardará en la nube cuando vuelva la conexión'],
+  error:['ti-cloud-x','No se pudo guardar en la nube. Se reintentará.']
+};
+function updateSync(keepError){
+  if(!keepError){
+    SYNC.state=!SYNC.user?'off':!SYNC.ready?(navigator.onLine?'syncing':'offline'):SYNC.inflight.size?(navigator.onLine?'saving':'offline'):'ok';
+  }
+  const [ic,txt]=SYNC_UI[SYNC.state];
+  const el=$('#cloud');if(el){el.innerHTML=`<i class="ti ${ic}"></i>`;el.setAttribute('aria-label',txt);el.dataset.state=SYNC.state;}
+  const t=$('#cloud-text');if(t) t.textContent=txt;
+}
+function softRender(){
+  const r=route();
+  if(r[2]==='editar'||r[0]==='rel'||(document.activeElement&&document.activeElement.matches('input,textarea'))) return;
+  rerender();
+}
+window.addEventListener('online',()=>{updateSync();scheduleSync();});
+window.addEventListener('offline',()=>updateSync());
+async function signIn(){
+  const f=await fbInit();
+  if(!f) return dialog({title:'Sin conexión',text:'Necesitas internet para entrar con Google. Intenta de nuevo en un momento.',ok:'Entendido',cancel:null});
+  const p=new f.A.GoogleAuthProvider();p.setCustomParameters({prompt:'select_account'});
+  try{await f.A.signInWithPopup(f.auth,p);toast('Listo: tus datos se guardan en la nube');}
+  catch(e){
+    if(e.code==='auth/popup-closed-by-user'||e.code==='auth/cancelled-popup-request') return;
+    if(e.code==='auth/popup-blocked'||e.code==='auth/operation-not-supported-in-this-environment')
+      return dialog({title:'No se abrió la ventana de Google',text:'Tu navegador bloqueó la ventana para entrar. Abre la app desde Chrome (Android) o Safari (iPhone) e intenta de nuevo.',ok:'Entendido',cancel:null});
+    dialog({title:'No se pudo entrar',text:`Revisa tu conexión e intenta de nuevo. (${e.code||e.message})`,ok:'Entendido',cancel:null});
+  }
 }
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveNow();});
 window.addEventListener('pagehide',()=>saveNow());
@@ -413,17 +550,19 @@ const isIOS=()=>/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platfo
 const isStandalone=()=>matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
 function banners(){
   let h='';
+  if(FB_CONFIG&&SYNC.authKnown&&!SYNC.user) h+=`<div class="banner"><i class="ti ti-cloud-upload"></i><div><b>Guarda todo en la nube</b><br>Entra con tu cuenta de Google y no perderás nada aunque cambies de teléfono.</div><button class="btn primary sm" data-act="signIn">Entrar</button></div>`;
   if(!isStandalone()&&!S.settings.hideInstall){
     if(isIOS()) h+=`<div class="banner"><i class="ti ti-device-mobile"></i><div><b>Instálala en tu iPhone</b><br>En Safari, toca el botón Compartir (el cuadro con una flecha) y luego «Agregar a pantalla de inicio».</div><button class="ib sm" data-act="hideInstall" aria-label="Cerrar aviso"><i class="ti ti-x"></i></button></div>`;
     else if(deferredPrompt) h+=`<div class="banner"><i class="ti ti-device-mobile"></i><div><b>Instala la app</b><br>Tendrás un ícono en tu pantalla de inicio.</div><button class="btn primary sm" data-act="install">Instalar</button><button class="ib sm" data-act="hideInstall" aria-label="Cerrar aviso"><i class="ti ti-x"></i></button></div>`;
   }
   const named=S.entries.filter(e=>e.name),total=named.length;
   const oldest=Math.min(...named.map(e=>e.createdAt||Date.now()),Date.now());
-  if(total>=5&&Date.now()-oldest>7*864e5&&Date.now()-(S.settings.lastBackup||0)>30*864e5) h+=`<div class="banner"><i class="ti ti-shield-check"></i><div><b>Guarda una copia</b><br>Así no pierdes tus fichas si cambias de teléfono.</div><button class="btn sm" data-act="backup">Guardar</button></div>`;
+  if(!SYNC.user&&total>=5&&Date.now()-oldest>7*864e5&&Date.now()-(S.settings.lastBackup||0)>30*864e5) h+=`<div class="banner"><i class="ti ti-shield-check"></i><div><b>Guarda una copia</b><br>Así no pierdes tus fichas si cambias de teléfono.</div><button class="btn sm" data-act="backup">Guardar</button></div>`;
   return h;
 }
 function libraryView(){
-  const head=`<header class="top"><h1 class="title">Mi biblioteca</h1><a class="ib" href="#/ajustes" aria-label="Ajustes"><i class="ti ti-settings"></i></a></header>`;
+  const cloud=FB_CONFIG?`<a class="ib cloud" id="cloud" href="#/ajustes" data-state="${SYNC.state}" aria-label="${SYNC_UI[SYNC.state][1]}"><i class="ti ${SYNC_UI[SYNC.state][0]}"></i></a>`:'';
+  const head=`<header class="top"><h1 class="title">Mi biblioteca</h1>${cloud}<a class="ib" href="#/ajustes" aria-label="Ajustes"><i class="ti ti-settings"></i></a></header>`;
   if(!S.books.some(b=>b.title)) return `<div class="screen">${head}${banners()}<div class="empty"><div class="empty-ic"><i class="ti ti-books"></i></div><h2>Empieza tu biblioteca</h2><p>Agrega el libro que estás leyendo y ve anotando sus personajes, lugares y palabras.</p><button class="btn primary big" data-act="newBook"><i class="ti ti-camera"></i> Agregar mi primer libro</button><br><button class="btn ghost" data-act="sample">Ver un libro de ejemplo</button></div></div>`;
   return `<div class="screen">${head}${banners()}<label class="srch"><i class="ti ti-search" aria-hidden="true"></i><input data-search="lib" type="search" enterkeyhint="search" placeholder="Buscar en todos tus libros" value="${esc(UI.q)}" autocomplete="off"></label><div id="list">${libraryList()}</div></div><button class="fab" data-act="newBook" aria-label="Agregar libro"><i class="ti ti-plus"></i></button>`;
 }
@@ -625,7 +764,14 @@ function settingsView(){
   let h=`<div class="screen"><header class="top">${backBtn('#/')}<h1 class="title sm">Ajustes</h1></header>`;
   h+=`<h2 class="sec">Tamaño de letra</h2><div class="seg">${[['normal','Normal'],['grande','Grande'],['enorme','Muy grande']].map(([v,l])=>`<button class="${st.size===v?'on':''}" data-act="setting" data-k="size" data-v="${v}">${l}</button>`).join('')}</div>`;
   h+=`<h2 class="sec">Apariencia</h2><div class="seg">${[['auto','Automática'],['light','Clara'],['dark','Oscura']].map(([v,l])=>`<button class="${st.theme===v?'on':''}" data-act="setting" data-k="theme" data-v="${v}">${l}</button>`).join('')}</div>`;
-  h+=`<h2 class="sec">Copia de seguridad</h2><div class="card"><p style="margin:0 0 .8rem">Tus ${nb} libros y ${ne} fichas se guardan solo en este teléfono. Guarda una copia de vez en cuando y mándatela por WhatsApp o correo, o súbela a Drive.</p><p class="hint" style="margin:0 0 .8rem">Última copia: ${lb}</p><button class="btn primary block" data-act="backup"><i class="ti ti-download"></i> Guardar copia</button><button class="btn block mt" data-act="restore"><i class="ti ti-upload"></i> Restaurar una copia</button></div>`;
+  if(FB_CONFIG){
+    const u=SYNC.user;
+    h+=`<h2 class="sec">Guardado en la nube</h2><div class="card">`;
+    if(u) h+=`<p style="margin:0 0 .3rem">Sesión iniciada como <b style="font-weight:500">${esc(u.displayName||u.email||'')}</b></p>${u.email?`<p class="hint" style="margin:0 0 .6rem">${esc(u.email)}</p>`:''}<p style="margin:0 0 .9rem;display:flex;gap:.5rem;align-items:center"><i class="ti ${SYNC_UI[SYNC.state][0]}" style="color:var(--acc);font-size:1.3rem"></i><span id="cloud-text">${SYNC_UI[SYNC.state][1]}</span></p><p class="hint" style="margin:0 0 .9rem">Cada cambio se guarda solo. Si cambias de teléfono o se borra la app, entra con esta misma cuenta y aparece todo.</p><button class="btn block" data-act="signOut">Cerrar sesión</button>`;
+    else h+=`<p style="margin:0 0 .9rem">Entra con tu cuenta de Google y todo se guardará solo en la nube. Si cambias de teléfono o se borra la app, vuelves a entrar y aparece todo.</p><button class="btn primary block" data-act="signIn"><i class="ti ti-brand-google"></i> Entrar con Google</button>`;
+    h+=`</div>`;
+  }
+  h+=`<h2 class="sec">Copia de seguridad</h2><div class="card"><p style="margin:0 0 .8rem">Tus ${nb} libros y ${ne} fichas se guardan en este teléfono${FB_CONFIG&&SYNC.user?' y en la nube':''}. También puedes guardar una copia en archivo y mandártela por WhatsApp o correo.</p><p class="hint" style="margin:0 0 .8rem">Última copia: ${lb}</p><button class="btn primary block" data-act="backup"><i class="ti ti-download"></i> Guardar copia</button><button class="btn block mt" data-act="restore"><i class="ti ti-upload"></i> Restaurar una copia</button></div>`;
   if(S.sagas.length) h+=`<h2 class="sec">Sagas</h2>`+S.sagas.slice().sort((a,b)=>cmp(a.name,b.name)).map(s=>{const n=S.books.filter(b=>b.sagaId===s.id&&b.title).length;return `<div class="relrow"><span>${esc(s.name)} <span class="mut">· ${n} ${n===1?'libro':'libros'}</span></span><button class="ib sm" data-act="renameSaga" data-id="${s.id}" aria-label="Cambiar nombre"><i class="ti ti-pencil"></i></button><button class="ib sm" data-act="delSaga" data-id="${s.id}" aria-label="Borrar saga"><i class="ti ti-trash"></i></button></div>`;}).join('');
   h+=`<h2 class="sec">Instalar en el celular</h2><div class="card"><p style="margin:0"><b style="font-weight:500">iPhone:</b></p><ol class="steps"><li>Abre esta página en Safari.</li><li>Toca el botón Compartir (cuadro con flecha hacia arriba).</li><li>Elige «Agregar a pantalla de inicio» y toca «Agregar».</li></ol><p style="margin:.8rem 0 0"><b style="font-weight:500">Android:</b></p><ol class="steps"><li>Abre esta página en Chrome.</li><li>Toca el menú ⋮ de arriba a la derecha.</li><li>Elige «Instalar app» o «Agregar a pantalla principal».</li></ol></div>`;
   h+=`<p class="about">Libreta de lecturas · funciona sin internet</p></div>`;
@@ -701,7 +847,8 @@ async function restore(){
   const ok=await dialog({title:'¿Restaurar esta copia?',text:`Tiene ${d.books.length} libros y ${d.entries.length} fichas. Reemplazará todo lo que hay ahora en la app.`,ok:'Restaurar',danger:true});
   if(!ok) return;
   const st=S.settings;
-  S=Object.assign(DEF(),{books:d.books,sagas:d.sagas||[],entries:d.entries,relations:d.relations||[]});S.settings=st;
+  const sy=S.sync;
+  S=Object.assign(DEF(),{books:d.books,sagas:d.sagas||[],entries:d.entries,relations:d.relations||[]});S.settings=st;S.sync=sy;
   await saveNow();toast('Copia restaurada');
   if(route().length) replaceTo('#/');else render();
 }
@@ -814,7 +961,13 @@ const A={
     const s=saga(d.id);const ok=await dialog({title:`¿Borrar la saga «${s.name}»?`,text:'Los libros y sus fichas no se borran; solo dejan de estar agrupados.',ok:'Borrar saga',danger:true});
     if(!ok) return;S.sagas=S.sagas.filter(x=>x.id!==s.id);S.books.forEach(b=>{if(b.sagaId===s.id)b.sagaId=null;});save();rerender();
   },
-  sample(){loadSample();rerender();toast('Libro de ejemplo agregado');}
+  sample(){loadSample();rerender();toast('Libro de ejemplo agregado');},
+  signIn(){signIn();},
+  async signOut(){
+    const ok=await dialog({title:'¿Cerrar sesión?',text:'Tus datos se quedan en este teléfono y en la nube, pero los cambios nuevos ya no se guardarán en la nube hasta que vuelvas a entrar.',ok:'Cerrar sesión'});
+    if(!ok||!fb) return;
+    await fb.A.signOut(fb.auth);toast('Sesión cerrada');
+  }
 };
 function checkRel(){
   const err=$('#rel-err');
@@ -905,7 +1058,7 @@ function loadSample(){
 /* ---------- arranque ---------- */
 (async()=>{
   const saved=await loadState();
-  if(saved){S=Object.assign(DEF(),saved);S.settings=Object.assign(DEF().settings,saved.settings||{});}
+  if(saved){S=Object.assign(DEF(),saved);S.settings=Object.assign(DEF().settings,saved.settings||{});if(!S.sync||!S.sync.known)S.sync={uid:null,known:{}};}
   S.books=S.books.filter(b=>b.title&&b.title.trim());
   S.entries.filter(e=>!e.name||!e.name.trim()).map(e=>e.id).forEach(removeEntry);
   applySettings();
@@ -913,6 +1066,7 @@ function loadSample(){
   render();
   try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
   if('serviceWorker' in navigator&&location.protocol!=='file:') navigator.serviceWorker.register('sw.js').catch(()=>{});
+  fbInit();
 })();
 </script>
 </body>
