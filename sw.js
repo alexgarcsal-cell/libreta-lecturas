@@ -1,6 +1,6 @@
 // Service worker: permite abrir la app sin internet.
 // Cambia VERSION cada vez que publiques cambios para que los teléfonos los reciban.
-const VERSION = 'libreta-v2';
+const VERSION = 'libreta-v3';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 // Archivos de otros sitios que sí conviene guardar para usar sin internet (letra, íconos, librería de Firebase).
 const CACHEABLE = [/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, /^https:\/\/cdn\.jsdelivr\.net\//, /^https:\/\/www\.gstatic\.com\/firebasejs\//];

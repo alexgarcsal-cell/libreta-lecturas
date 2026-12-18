@@ -163,6 +163,8 @@ html[data-theme=dark] .av.t-lugar{background:#2B382D;color:#A9C4A9}html[data-the
 .unit{display:flex;flex-direction:column;align-items:center;gap:.1rem}
 .tn{display:inline-flex;flex-direction:column;align-items:center;gap:.25rem;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.45rem .5rem;font-family:var(--serif);font-size:.82rem;min-width:4.2rem;max-width:6.5rem;line-height:1.2}
 .tn img{width:2.1rem;height:2.1rem;border-radius:50%;object-fit:cover}
+.tnc{font-family:var(--sans);font-size:.7rem;color:var(--mut)}
+.tn.on .tnc{color:var(--acc-ink)}
 .tn.on{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
 .hrt{color:var(--gold);font-size:.85rem}
 #overlay .bg{position:fixed;inset:0;background:rgba(30,20,15,.45);display:flex;align-items:flex-end;justify-content:center;z-index:20;padding:1rem 1rem calc(env(safe-area-inset-bottom) + 1rem)}
@@ -392,7 +394,26 @@ function mkEntry(type,bookId,name=''){
   const e={id:uid(),type,bookId,name,aliases:[],gender:'',groups:[],where:'',text:'',photo:null,star:false,createdAt:Date.now(),updatedAt:Date.now()};
   S.entries.push(e);return e;
 }
-function removeEntry(id){S.entries=S.entries.filter(e=>e.id!==id);S.relations=S.relations.filter(r=>r.a!==id&&r.b!==id);S.entries.forEach(e=>{if(e.groups)e.groups=e.groups.filter(g=>g!==id);});}
+/* ---------- subgrupos (hasta 5 niveles) ---------- */
+const MAX_NIVELES=5;
+function gParent(g){const p=g&&g.parentId&&ent(g.parentId);return p&&p.type==='grupo'&&p.name&&p.name.trim()?p:null;}
+function gPath(g){const out=[];let c=g;while(c&&out.length<12&&!out.includes(c)){out.unshift(c);c=gParent(c);}return out;}
+const gDepth=g=>gPath(g).length;
+const gLabel=g=>gPath(g).map(x=>x.name).join(' › ');
+function gChildren(g,b){return inScope(b,'grupo').filter(x=>x.parentId===g.id&&x.id!==g.id).sort((x,y)=>cmp(x.name,y.name));}
+function gDesc(g,b){const out=[],st=[g];while(st.length){const c=st.pop();for(const k of gChildren(c,b)){if(k!==g&&!out.includes(k)){out.push(k);st.push(k);}}}return out;}
+function gHeight(g,b,n=0){const k=gChildren(g,b);if(!k.length||n>10)return 1;return 1+Math.max(...k.map(x=>gHeight(x,b,n+1)));}
+// Todos los grupos en orden de árbol: [{g, level}]
+function groupTree(b){
+  const all=inScope(b,'grupo');const out=[];const seen=new Set();
+  const walk=(g,l)=>{if(seen.has(g.id))return;seen.add(g.id);out.push({g,level:l});gChildren(g,b).forEach(k=>walk(k,l+1));};
+  all.filter(g=>!gParent(g)||!all.includes(gParent(g))).sort((x,y)=>cmp(x.name,y.name)).forEach(g=>walk(g,1));
+  all.filter(g=>!seen.has(g.id)).forEach(g=>walk(g,1));
+  return out;
+}
+const indent=l=>'\u00A0\u00A0\u00A0\u00A0'.repeat(l-1)+(l>1?'› ':'');
+
+function removeEntry(id){const gone=ent(id);if(gone&&gone.type==='grupo')S.entries.forEach(x=>{if(x.parentId===id)x.parentId=gone.parentId||null;});S.entries=S.entries.filter(e=>e.id!==id);S.relations=S.relations.filter(r=>r.a!==id&&r.b!==id);S.entries.forEach(e=>{if(e.groups)e.groups=e.groups.filter(g=>g!==id);});}
 function removeBook(id){S.entries.filter(e=>e.bookId===id).map(e=>e.id).forEach(removeEntry);S.books=S.books.filter(b=>b.id!==id);}
 
 /* ---------- enlaces automáticos ---------- */
@@ -503,6 +524,7 @@ function render(){
     else if(r[0]==='ficha') html=entryView(r[1]);
     else if(r[0]==='rel') html=relView(r[1]);
     else if(r[0]==='arbol') html=treeView(r[1],r[2]);
+    else if(r[0]==='grupos') html=groupTreeView(r[1],r[2]);
     else if(r[0]==='ajustes') html=settingsView();
     else html=notFound();
   }catch(err){console.error(err);html=notFound();}
@@ -526,8 +548,14 @@ function avatar(e,big){
   return `<div class="${cls}"><i class="ti ${TYPES[e.type].icon}" aria-hidden="true"></i></div>`;
 }
 function subOf(e){
-  if(e.type==='grupo'){const n=S.entries.filter(x=>x.name&&(x.groups||[]).includes(e.id)).length;if(n)return `${n} ${n===1?'miembro':'miembros'}`;}
   const parts=[];
+  if(e.type==='grupo'){
+    const n=S.entries.filter(x=>x.name&&(x.groups||[]).includes(e.id)).length;
+    const k=S.entries.filter(x=>x.type==='grupo'&&x.name&&x.parentId===e.id).length;
+    if(n) parts.push(`${n} ${n===1?'miembro':'miembros'}`);
+    if(k) parts.push(`${k} ${k===1?'subgrupo':'subgrupos'}`);
+    if(parts.length) return parts.join(' · ');
+  }
   if(e.aliases&&e.aliases.length) parts.push(e.aliases.slice(0,2).join(', '));
   if(e.type==='personaje'){const gs=(e.groups||[]).map(ent).filter(Boolean).map(g=>g.name);if(gs.length)parts.push(gs.slice(0,2).join(', '));}
   if(!parts.length&&e.text) parts.push(snip(e.text,70));
@@ -535,6 +563,7 @@ function subOf(e){
 }
 function rowHtml(e,opt={}){
   let sub=subOf(e);
+  if(opt.sub) sub=[opt.sub,sub].filter(Boolean).join(' · ');
   if(opt.book){const b=book(e.bookId);sub=[TYPES[e.type].one,b&&b.title,sub].filter(Boolean).join(' · ');}
   else if(opt.type) sub=[cap(TYPES[e.type].one),sub].filter(Boolean).join(' · ');
   return `<a class="row" href="#/ficha/${e.id}">${avatar(e)}<div class="rb"><div class="rn">${esc(e.name)}${e.star?' <span class="gold">★</span>':''}</div>${sub?`<div class="rs">${esc(sub)}</div>`:''}</div><i class="ti ti-chevron-right chev" aria-hidden="true"></i></a>`;
@@ -621,7 +650,10 @@ function bookList(){
   }
   let items=inScope(b,type);
   if(UI.star) items=items.filter(e=>e.star);
-  if(type==='personaje'&&UI.group) items=items.filter(e=>(e.groups||[]).includes(UI.group));
+  if(type==='personaje'&&UI.group){
+    const g=ent(UI.group);const ids=new Set([UI.group,...(g?gDesc(g,b).map(x=>x.id):[])]);
+    items=items.filter(e=>(e.groups||[]).some(x=>ids.has(x)));
+  }
   if(!items.length){
     if(UI.star||(type==='personaje'&&UI.group)) return `<p class="empty-s">No hay fichas con este filtro.</p>`;
     const T=TYPES[type];
@@ -631,6 +663,11 @@ function bookList(){
   if(sort==='new') items.sort((a,c)=>c.createdAt-a.createdAt);
   else if(sort==='old') items.sort((a,c)=>a.createdAt-c.createdAt);
   else items.sort((a,c)=>cmp(a.name,c.name));
+  const gbtn=type==='grupo'?`<a class="btn block" href="#/grupos/${b.id}" style="margin-bottom:.7rem"><i class="ti ti-sitemap"></i> Ver como árbol</a>`:'';
+  if(type==='grupo'&&sort==='az'&&!UI.star){
+    return gbtn+groupTree(b).map(({g,level})=>`<div style="margin-left:${(level-1)*1.1}rem">${rowHtml(g)}</div>`).join('');
+  }
+  if(type==='grupo') return gbtn+items.map(e=>{const p=gParent(e);return rowHtml(e,p?{sub:'En '+gLabel(p)}:{});}).join('');
   if(sort!=='az') return items.map(e=>rowHtml(e)).join('');
   let h='',L=null;
   for(const e of items){const l=letterOf(e.name);if(l!==L){L=l;h+=`<div class="lt">${l}</div>`;}h+=rowHtml(e);}
@@ -647,13 +684,20 @@ function entryView(id){
   if(e.where) h+=`<div class="meta"><i class="ti ti-bookmark" aria-hidden="true"></i> Aparece en: ${esc(e.where)}</div>`;
   h+=`<div class="meta"><i class="ti ${T.icon}" aria-hidden="true"></i> ${cap(T.one)}${sg?` · ${esc(b.title)}`:''}</div>`;
   const gs=(e.groups||[]).map(ent).filter(g=>g&&g.name);
-  if(gs.length) h+=`<div class="chips wrap">${gs.map(g=>`<a class="chip" href="#/ficha/${g.id}"><i class="ti ti-users" aria-hidden="true"></i> ${esc(g.name)}</a>`).join('')}</div>`;
+  if(gs.length) h+=`<div class="chips wrap">${gs.map(g=>`<a class="chip" href="#/ficha/${g.id}"><i class="ti ti-users" aria-hidden="true"></i> ${esc(gLabel(g))}</a>`).join('')}</div>`;
+  if(e.type==='grupo'&&gParent(e)) h+=`<div class="meta">Parte de: ${gPath(e).slice(0,-1).map(p=>`<a class="lk" href="#/ficha/${p.id}">${esc(p.name)}</a>`).join(' › ')}</div>`;
   h+=`</div>`;
   if(e.text&&e.text.trim()) h+=`<h2 class="sec">${e.type==='glosario'?'Significado':'Datos'}</h2><div class="card prose">${linkify(e.text,b,id)}</div>`;
   else h+=`<a class="card" href="#/ficha/${id}/editar" style="display:block;text-align:center;color:var(--mut);margin-top:1rem"><i class="ti ti-pencil"></i> Toca aquí para escribir ${e.type==='glosario'?'su significado':'sus datos'}</a>`;
   if(e.type==='grupo'){
-    const mem=S.entries.filter(x=>x.name&&(x.groups||[]).includes(id)).sort((a,c)=>cmp(a.name,c.name));
-    h+=`<h2 class="sec">Miembros</h2>`+(mem.length?mem.map(m=>rowHtml(m)).join(''):`<p class="hint">Para agregar miembros, abre la ficha de un personaje, toca el lápiz y elige este grupo.</p>`);
+    const kids=gChildren(e,b),desc=gDesc(e,b);
+    h+=`<h2 class="sec">Subgrupos</h2>`+kids.map(k=>rowHtml(k)).join('');
+    if(gDepth(e)<MAX_NIVELES) h+=`<button class="btn block${kids.length?' mt':''}" data-act="newSubgroup" data-id="${id}"><i class="ti ti-plus"></i> Agregar subgrupo</button>`;
+    else h+=`<p class="hint">Este grupo ya está en el nivel ${MAX_NIVELES}, el máximo.</p>`;
+    if(kids.length||gParent(e)) h+=`<a class="btn block mt" href="#/grupos/${b.id}/${id}"><i class="ti ti-sitemap"></i> Ver árbol del grupo</a>`;
+    const ids=new Set([id,...desc.map(x=>x.id)]);
+    const mem=S.entries.filter(x=>x.name&&x.type!=='grupo'&&(x.groups||[]).some(g=>ids.has(g))).sort((a,c)=>cmp(a.name,c.name));
+    h+=`<h2 class="sec">Miembros</h2>`+(mem.length?mem.map(m=>{const direct=(m.groups||[]).includes(id);const via=direct?null:(m.groups||[]).map(ent).find(g=>g&&ids.has(g.id));return rowHtml(m,via?{sub:'En '+via.name}:{});}).join(''):`<p class="hint">Para agregar miembros, abre la ficha de un personaje, toca el lápiz y elige este grupo.</p>`);
   }
   if(e.type==='personaje'){
     const rels=relsOf(e);
@@ -679,8 +723,15 @@ function editEntryView(id){
   if(e.type!=='glosario') h+=`<label class="field"><span>Otros nombres o apodos</span><input data-f="aliases" ${d} value="${esc((e.aliases||[]).join(', '))}" placeholder="${e.type==='personaje'?'Lizzy, Eliza':''}" autocomplete="off"><small>Sepáralos con comas. Sirven para buscar y para los enlaces.</small></label>`;
   if(e.type==='personaje'){
     h+=`<div class="field"><span>Es…</span><div class="seg">${[['f','Mujer'],['m','Hombre'],['','No sé / otro']].map(([v,l])=>`<button class="${(e.gender||'')===v?'on':''}" data-act="setF" data-f="gender" data-v="${v}" ${d}>${l}</button>`).join('')}</div><small>Sirve para que las relaciones digan «madre» o «padre», «hija» o «hijo».</small></div>`;
-    const gs=inScope(b,'grupo').sort((x,y)=>cmp(x.name,y.name));
-    h+=`<div class="field"><span>Grupos</span><div class="chips wrap">${gs.map(g=>`<button class="chip${(e.groups||[]).includes(g.id)?' on':''}" data-act="toggleGroup" data-g="${g.id}" ${d}>${esc(g.name)}</button>`).join('')}<button class="chip" data-act="newGroup" ${d}><i class="ti ti-plus"></i> Nuevo grupo</button></div></div>`;
+    const gs=groupTree(b).map(x=>x.g);
+    h+=`<div class="field"><span>Grupos</span><div class="chips wrap">${gs.map(g=>`<button class="chip${(e.groups||[]).includes(g.id)?' on':''}" data-act="toggleGroup" data-g="${g.id}" ${d}>${esc(gLabel(g))}</button>`).join('')}<button class="chip" data-act="newGroup" ${d}><i class="ti ti-plus"></i> Nuevo grupo</button></div></div>`;
+  }
+  if(e.type==='grupo'){
+    const desc=new Set(gDesc(e,b).map(x=>x.id)),hgt=gHeight(e,b);
+    const opts=groupTree(b).filter(({g})=>g.id!==id&&!desc.has(g.id)&&gDepth(g)+hgt<=MAX_NIVELES);
+    const par=gParent(e);
+    h+=`<div class="field"><span>Pertenece a</span><button class="btn block" style="justify-content:space-between" data-act="pickParent" ${d}><span>${par?esc(gLabel(par)):'Ninguno (es un grupo principal)'}</span><i class="ti ti-chevron-down"></i></button><small>Para hacerlo subgrupo de otro. Puedes tener hasta ${MAX_NIVELES} niveles, por ejemplo: Reino › Casa › Rama.</small></div>`;
+    UI.parentOpts=[{v:'',l:'Ninguno (grupo principal)',on:!par},...opts.map(({g,level})=>({v:g.id,l:indent(level)+g.name,on:par&&par.id===g.id}))];
   }
   h+=`<label class="field"><span>Dónde aparece</span><input data-f="where" ${d} value="${esc(e.where)}" placeholder="Capítulo 3, página 45" autocomplete="off"></label>`;
   h+=`<label class="field"><span>${e.type==='glosario'?'Significado':'Datos y notas'}</span><textarea data-f="text" ${d} rows="7" placeholder="${e.type==='glosario'?'Qué significa y en qué parte se usa.':'Quién es, cómo es, qué hace en la historia…'}">${esc(e.text)}</textarea><small>Si escribes el nombre de otro personaje, lugar o grupo, se convierte en enlace solo.</small></label>`;
@@ -724,19 +775,41 @@ function treeView(bookId,focus){
   const unit=u=>`<li><div class="unit">${node(u.p)}${u.ss.map(s=>`<span class="hrt" aria-label="pareja">♥</span>${node(s)}`).join('')}</div>${u.kids.length?`<ul>${u.kids.map(unit).join('')}</ul>`:''}</li>`;
   let h=`<div class="screen"><header class="top">${backBtn(focus?'#/ficha/'+focus:'#/libro/'+bookId)}<h1 class="title sm">Árbol genealógico</h1><button class="ib" data-act="zoom" data-v="-1" aria-label="Alejar"><i class="ti ti-zoom-out"></i></button><button class="ib" data-act="zoom" data-v="1" aria-label="Acercar"><i class="ti ti-zoom-in"></i></button></header>`;
   if(!trees.length) return h+`<div class="empty sm"><div class="empty-ic"><i class="ti ti-binary-tree"></i></div><h2>Todavía no hay familias</h2><p>Agrega relaciones de padre, madre, hijo o hija en las fichas de los personajes y el árbol se arma solo.</p></div></div>`;
-  postRender=()=>{
-    document.querySelectorAll('.treewrap').forEach(w=>{
-      const t=$('.tree',w);
-      if(!UI.zoomSet){t.style.zoom=1;const fit=(w.clientWidth-16)/t.scrollWidth;t.style.zoom=Math.max(.6,Math.min(1,fit));}
-      const f=$('.tn.on',w)||$('.tree>ul>li>.unit',w);
-      if(f){const r=f.getBoundingClientRect(),wr=w.getBoundingClientRect();w.scrollLeft+=r.left+r.width/2-(wr.left+wr.width/2);}
-    });
-  };
+  postRender=fitTrees;
   for(const t of trees){
     const r=ent(t.p);const fg=[r,...t.ss.map(ent)].flatMap(x=>(x.groups||[]).map(ent)).find(g=>g&&/^familia|^casa/i.test(g.name));
     h+=`<h2 class="sec">${esc(fg?fg.name:'Familia de '+r.name)}</h2><div class="treewrap"><div class="tree" style="zoom:${UI.zoom}"><ul>${unit(t)}</ul></div></div>`;
   }
   return h+`<p class="hint" style="text-align:center"><i class="ti ti-hand-finger"></i> Toca un nombre para abrir su ficha. Desliza para ver todo el árbol.</p></div>`;
+}
+
+function fitTrees(){
+  document.querySelectorAll('.treewrap').forEach(w=>{
+    const t=$('.tree',w);
+    if(!UI.zoomSet){t.style.zoom=1;const fit=(w.clientWidth-16)/t.scrollWidth;t.style.zoom=Math.max(.6,Math.min(1,fit));}
+    const f=$('.tn.on',w)||$('.tree>ul>li>.unit',w)||$('.tree>ul>li>.tn',w);
+    if(f){const r=f.getBoundingClientRect(),wr=w.getBoundingClientRect();w.scrollLeft+=r.left+r.width/2-(wr.left+wr.width/2);}
+  });
+}
+
+/* ---------- vista: árbol de grupos ---------- */
+function groupTreeView(bookId,focus){
+  const b=book(bookId);if(!b) return notFound();
+  const fg=focus&&ent(focus);
+  let roots=groupTree(b).filter(x=>x.level===1).map(x=>x.g);
+  if(fg) roots=[gPath(fg)[0]];
+  const count=g=>S.entries.filter(x=>x.name&&x.type!=='grupo'&&(x.groups||[]).includes(g.id)).length;
+  const seen=new Set();
+  const unit=g=>{
+    if(seen.has(g.id)) return '';seen.add(g.id);
+    const n=count(g),kids=gChildren(g,b);
+    return `<li><a class="tn${g.id===focus?' on':''}" href="#/ficha/${g.id}"><span>${esc(g.name)}</span>${n?`<small class="tnc">${n} ${n===1?'miembro':'miembros'}</small>`:''}</a>${kids.length?`<ul>${kids.map(unit).join('')}</ul>`:''}</li>`;
+  };
+  let h=`<div class="screen"><header class="top">${backBtn(focus?'#/ficha/'+focus:'#/libro/'+bookId+'/grupo')}<h1 class="title sm">Árbol de grupos</h1><button class="ib" data-act="zoom" data-v="-1" aria-label="Alejar"><i class="ti ti-zoom-out"></i></button><button class="ib" data-act="zoom" data-v="1" aria-label="Acercar"><i class="ti ti-zoom-in"></i></button></header>`;
+  if(!roots.length) return h+`<div class="empty sm"><div class="empty-ic"><i class="ti ti-sitemap"></i></div><h2>Todavía no hay grupos</h2><p>Crea grupos en la pestaña Grupos y agrégales subgrupos; el árbol se arma solo.</p></div></div>`;
+  postRender=fitTrees;
+  for(const r of roots) h+=`<div class="treewrap"><div class="tree" style="zoom:${UI.zoom}"><ul>${unit(r)}</ul></div></div>`;
+  return h+`<p class="hint" style="text-align:center"><i class="ti ti-hand-finger"></i> Toca un grupo para abrir su ficha. Desliza para ver todo el árbol.</p></div>`;
 }
 
 /* ---------- vista: editar libro ---------- */
@@ -860,8 +933,8 @@ const A={
   sort(d){S.settings.sort=d.v;save();rerender();},
   starFilter(){UI.star=!UI.star;rerender();},
   async groupFilter(){
-    const gs=inScope(book(UI.curBook),'grupo').sort((x,y)=>cmp(x.name,y.name));
-    const v=await sheet('Mostrar solo un grupo',[{v:'',l:'Todos los personajes',on:!UI.group},...gs.map(g=>({v:g.id,l:g.name,on:UI.group===g.id}))]);
+    const gs=groupTree(book(UI.curBook));
+    const v=await sheet('Mostrar solo un grupo',[{v:'',l:'Todos los personajes',on:!UI.group},...gs.map(({g,level})=>({v:g.id,l:indent(level)+g.name,on:UI.group===g.id}))]);
     if(v===null) return;UI.group=v||null;rerender();
   },
   newBook(){
@@ -903,6 +976,15 @@ const A={
     obj[d.f]=v;obj.updatedAt=Date.now();save();rerender();
   },
   toggleGroup(d){const e=ent(d.id);const gs=e.groups||(e.groups=[]);const i=gs.indexOf(d.g);if(i<0)gs.push(d.g);else gs.splice(i,1);save();rerender();},
+  newSubgroup(d){
+    const p=ent(d.id);if(!p) return;
+    const g=mkEntry('grupo',p.bookId);g.parentId=p.id;
+    draft={kind:'entry',id:g.id,hash:'#/ficha/'+g.id+'/editar'};go(draft.hash);
+  },
+  async pickParent(d){
+    const e=ent(d.id);const v=await sheet('¿A qué grupo pertenece?',UI.parentOpts||[]);
+    if(v===null) return;e.parentId=v||null;e.updatedAt=Date.now();save();rerender();
+  },
   async newGroup(d){
     const e=ent(d.id);const name=await dialog({title:'Nuevo grupo',input:'',ph:'Familia Bennet',ok:'Crear'});
     if(!name) return;
@@ -923,7 +1005,7 @@ const A={
   noPhoto(d){const obj=d.book?book(d.book):ent(d.id);obj[d.book?'cover':'photo']=null;save();rerender();},
   async delEntry(d){
     const e=ent(d.id);const T=TYPES[e.type];
-    const ok=await dialog({title:`¿Borrar «${e.name}»?`,text:`Se borrará este ${T.one} y sus relaciones. No se puede deshacer.`,ok:'Borrar',danger:true});
+    const ok=await dialog({title:`¿Borrar «${e.name}»?`,text:`Se borrará este ${T.one} y sus relaciones.${e.type==='grupo'&&S.entries.some(x=>x.parentId===e.id)?' Sus subgrupos no se borran: suben un nivel.':''} No se puede deshacer.`,ok:'Borrar',danger:true});
     if(!ok) return;
     const bk=e.bookId,type=e.type;removeEntry(e.id);draft=null;save();toast('Borrado');
     backToPrefix('#/libro/'+bk,'#/libro/'+bk+'/'+type);
@@ -1027,6 +1109,7 @@ function loadSample(){
   const E=(type,name,o={})=>{const e=mkEntry(type,b.id,name);Object.assign(e,o);e.createdAt=t0+(++k);return e;};
   const gB=E('grupo','Familia Bennet',{text:'La familia que vive en Longbourn: los padres y sus cinco hijas.'});
   const gBi=E('grupo','Familia Bingley',{text:'Charles Bingley y sus hermanas, recién llegados a Netherfield.'});
+  const gH=E('grupo','Hermanas Bennet',{parentId:gB.id,text:'Las cinco hijas de los Bennet.'});
   const gR=E('grupo','La milicia',{aliases:['el regimiento'],text:'Oficiales instalados en Meryton durante el invierno.'});
   E('lugar','Longbourn',{text:'Casa de la familia Bennet, en Hertfordshire.',where:'Capítulo 1'});
   E('lugar','Netherfield',{text:'Finca cercana que alquila Charles Bingley.',where:'Capítulo 1'});
@@ -1035,11 +1118,11 @@ function loadSample(){
   E('lugar','Rosings',{text:'Casa de Lady Catherine de Bourgh, en Kent.'});
   const sr=E('personaje','Sr. Bennet',{gender:'m',groups:[gB.id],text:'Padre de las cinco hermanas. Irónico y tranquilo, prefiere su biblioteca. Su hija favorita es Elizabeth Bennet.',where:'Capítulo 1'});
   const sra=E('personaje','Sra. Bennet',{gender:'f',groups:[gB.id],text:'Su gran preocupación es casar bien a sus hijas. Se pone nerviosa con facilidad.',where:'Capítulo 1'});
-  const jane=E('personaje','Jane Bennet',{gender:'f',groups:[gB.id],text:'La mayor y la más dulce. Se enamora de Bingley en el baile de Meryton.',where:'Capítulo 2'});
-  const liz=E('personaje','Elizabeth Bennet',{gender:'f',star:true,aliases:['Lizzy','Eliza'],groups:[gB.id],text:'Segunda hija. Ingeniosa y de juicio rápido. Al principio desconfía de Darcy por lo que le cuenta Wickham. Más tarde visita Pemberley con sus tíos.',where:'Capítulo 1'});
-  const mary=E('personaje','Mary Bennet',{gender:'f',groups:[gB.id],text:'La hermana seria y estudiosa.'});
-  const kitty=E('personaje','Kitty Bennet',{gender:'f',aliases:['Catherine Bennet'],groups:[gB.id],text:'Sigue en todo a su hermana Lydia.'});
-  const lydia=E('personaje','Lydia Bennet',{gender:'f',groups:[gB.id],text:'La menor y la más alocada. Vive pendiente de los oficiales de la milicia.'});
+  const jane=E('personaje','Jane Bennet',{gender:'f',groups:[gH.id],text:'La mayor y la más dulce. Se enamora de Bingley en el baile de Meryton.',where:'Capítulo 2'});
+  const liz=E('personaje','Elizabeth Bennet',{gender:'f',star:true,aliases:['Lizzy','Eliza'],groups:[gH.id],text:'Segunda hija. Ingeniosa y de juicio rápido. Al principio desconfía de Darcy por lo que le cuenta Wickham. Más tarde visita Pemberley con sus tíos.',where:'Capítulo 1'});
+  const mary=E('personaje','Mary Bennet',{gender:'f',groups:[gH.id],text:'La hermana seria y estudiosa.'});
+  const kitty=E('personaje','Kitty Bennet',{gender:'f',aliases:['Catherine Bennet'],groups:[gH.id],text:'Sigue en todo a su hermana Lydia.'});
+  const lydia=E('personaje','Lydia Bennet',{gender:'f',groups:[gH.id],text:'La menor y la más alocada. Vive pendiente de los oficiales de la milicia.'});
   const darcy=E('personaje','Fitzwilliam Darcy',{gender:'m',star:true,aliases:['Darcy','Sr. Darcy'],text:'Dueño de Pemberley. Orgulloso y reservado; amigo íntimo de Bingley.',where:'Capítulo 3'});
   const bing=E('personaje','Charles Bingley',{gender:'m',aliases:['Bingley','Sr. Bingley'],groups:[gBi.id],text:'Alegre y amable. Alquila Netherfield.',where:'Capítulo 1'});
   const car=E('personaje','Caroline Bingley',{gender:'f',groups:[gBi.id],text:'Hermana de Bingley. Tiene la mira puesta en Darcy.'});
